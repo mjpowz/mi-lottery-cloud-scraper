@@ -17,49 +17,75 @@ function parseIntClean(str) {
   return Number.isFinite(n) ? n : 0;
 }
 
-async function extractTicketImageUrl(page, gameUrl) {
+function slugify(str) {
+  return String(str || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
+async function extractTicketImageUrl(page, gameUrl, gameName) {
   if (!gameUrl) return "";
   try {
     await page.goto(gameUrl, { waitUntil: "domcontentloaded", timeout: 60000 });
-    await page.waitForTimeout(2000);
+    await page.waitForTimeout(2500);
 
-    // Click "Ticket Image" button/tab/link if present so modal/image renders
-    const ticketBtn = page.getByRole("button", { name: /ticket image/i }).first();
-    if (await ticketBtn.count()) {
-      await ticketBtn.click({ timeout: 5000 }).catch(() => {});
-      await page.waitForTimeout(1000);
-    } else {
-      const ticketLink = page.locator("a, button", { hasText: /ticket image/i }).first();
-      if (await ticketLink.count()) {
-        await ticketLink.click({ timeout: 5000 }).catch(() => {});
-        await page.waitForTimeout(1000);
-      }
+    // Click "Ticket Image" button/link if present
+    const ticketControl = page.locator("button, a, [role='button']", { hasText: /ticket image/i }).first();
+    if (await ticketControl.count()) {
+      await ticketControl.click({ timeout: 5000 }).catch(() => {});
+      await page.waitForTimeout(1200);
     }
 
-    const imgUrl = await page.evaluate(() => {
+    const nameSlug = slugify(gameName);
+    const imgUrl = await page.evaluate((slug) => {
+      const candidates = [];
+
+      // Collect all img elements and check src, currentSrc, data-src, srcset
       const imgs = Array.from(document.querySelectorAll("img"));
-      // Prefer Contentful ticket images (often contain "ticket" or "covered" or ctfassets)
-      const scored = imgs
-        .map(img => {
-          const src = img.currentSrc || img.src || "";
-          if (!src || !src.startsWith("http")) return null;
-          if (/logo|icon|favicon|avatar|badge|banner/i.test(src)) return null;
+      for (const img of imgs) {
+        const rawUrls = [
+          img.currentSrc,
+          img.src,
+          img.getAttribute("data-src"),
+          img.getAttribute("data-lazy-src")
+        ];
+
+        const srcset = img.getAttribute("srcset") || "";
+        if (srcset) {
+          for (const part of srcset.split(",")) {
+            const firstToken = part.trim().split(/\s+/)[0];
+            if (firstToken) rawUrls.push(firstToken);
+          }
+        }
+
+        for (const u of rawUrls) {
+          if (!u || !u.startsWith("http")) continue;
+          if (/logo|icon|favicon|avatar|badge|footer|header|nav/i.test(u)) continue;
 
           let score = 0;
-          if (src.includes("images.ctfassets.net")) score += 5;
-          if (/ticket/i.test(src)) score += 4;
-          if (/covered|front|back|instore|instant/i.test(src)) score += 3;
-          if (/\.(webp|png|jpg|jpeg)(\?|$)/i.test(src)) score += 2;
+          const lower = u.toLowerCase();
+          if (lower.includes("images.ctfassets.net")) score += 6;
+          if (lower.includes("ticket")) score += 5;
+          if (/covered|comp|front|back|instore|instant/.test(lower)) score += 3;
+          if (/\.(webp|png|jpg|jpeg)(\?|$)/.test(lower)) score += 2;
+          if (slug && lower.includes(slug.split("-")[0])) score += 2;
+
+          // Boost images inside modals/dialogs or visible areas
+          if (img.closest("[role='dialog'], .modal, [class*='modal'], [class*='dialog']")) {
+            score += 4;
+          }
+
           const rect = img.getBoundingClientRect();
-          if (rect.width >= 120 && rect.height >= 80) score += 2;
+          if (rect.width >= 100 && rect.height >= 70) score += 2;
 
-          return { src, score };
-        })
-        .filter(Boolean)
-        .sort((a, b) => b.score - a.score);
+          candidates.push({ url: u, score });
+        }
+      }
 
-      return scored.length > 0 && scored[0].score >= 4 ? scored[0].src : "";
-    });
+      candidates.sort((a, b) => b.score - a.score);
+      return candidates.length > 0 && candidates[0].score >= 5 ? candidates[0].url : "";
+    }, nameSlug);
 
     return imgUrl;
   } catch (err) {
@@ -127,6 +153,12 @@ async function run() {
     const byGame = {};
     const rows = Array.from(document.querySelectorAll("table tr"));
 
+    // Collect all /games/ links on the page as a backup
+    const allGameLinks = Array.from(document.querySelectorAll("a[href*='/games/']")).map(a => ({
+      href: new URL(a.getAttribute("href"), window.location.origin).href,
+      text: (a.innerText || "").trim().toLowerCase()
+    }));
+
     for (const row of rows) {
       const cells = Array.from(row.querySelectorAll("td"));
       if (cells.length < 5) continue;
@@ -145,9 +177,18 @@ async function run() {
 
       if (!gameName || !Number.isFinite(prizeVal) || prizeVal <= 0) continue;
 
-      const anchor = cells[0].querySelector("a[href]") || row.querySelector("a[href*='/games/']");
+      const anchor =
+        cells[0].querySelector("a[href*='/games/']") ||
+        cells[0].querySelector("a[href]") ||
+        row.querySelector("a[href*='/games/']");
       const href = anchor ? anchor.getAttribute("href") : "";
-      const gameUrl = href ? new URL(href, window.location.origin).href : "";
+      let gameUrl = href ? new URL(href, window.location.origin).href : "";
+
+      if (!gameUrl) {
+        const lowerName = gameName.toLowerCase();
+        const matchLink = allGameLinks.find(l => l.text && (l.text.includes(lowerName) || lowerName.includes(l.text)));
+        if (matchLink) gameUrl = matchLink.href;
+      }
 
       const cleanRem = Number.isFinite(remVal) ? remVal : 0;
       const cleanStart = Number.isFinite(startVal) ? startVal : 0;
@@ -187,9 +228,15 @@ async function run() {
   // 3. Visit each $1M+ game page to capture its ticket image URL
   const imageByKey = {};
   for (const [key, g] of Object.entries(gamesMapObj)) {
-    if ((Number(g.topPrize) || 0) >= 1000000 && g.gameUrl) {
-      console.log(`Fetching ticket image for: ${g.gameName}`);
-      imageByKey[key] = await extractTicketImageUrl(page, g.gameUrl);
+    if ((Number(g.topPrize) || 0) >= 1000000) {
+      console.log(`Game "${g.gameName}" -> url: "${g.gameUrl || "(none)"}"`);
+      if (g.gameUrl) {
+        const img = await extractTicketImageUrl(page, g.gameUrl, g.gameName);
+        imageByKey[key] = img;
+        console.log(`  ticketImage: "${img || "(empty)"}"`);
+      } else {
+        imageByKey[key] = "";
+      }
     } else {
       imageByKey[key] = "";
     }
