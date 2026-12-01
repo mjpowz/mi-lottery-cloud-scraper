@@ -17,6 +17,57 @@ function parseIntClean(str) {
   return Number.isFinite(n) ? n : 0;
 }
 
+async function extractTicketImageUrl(page, gameUrl) {
+  if (!gameUrl) return "";
+  try {
+    await page.goto(gameUrl, { waitUntil: "domcontentloaded", timeout: 60000 });
+    await page.waitForTimeout(2000);
+
+    // Click "Ticket Image" button/tab/link if present so modal/image renders
+    const ticketBtn = page.getByRole("button", { name: /ticket image/i }).first();
+    if (await ticketBtn.count()) {
+      await ticketBtn.click({ timeout: 5000 }).catch(() => {});
+      await page.waitForTimeout(1000);
+    } else {
+      const ticketLink = page.locator("a, button", { hasText: /ticket image/i }).first();
+      if (await ticketLink.count()) {
+        await ticketLink.click({ timeout: 5000 }).catch(() => {});
+        await page.waitForTimeout(1000);
+      }
+    }
+
+    const imgUrl = await page.evaluate(() => {
+      const imgs = Array.from(document.querySelectorAll("img"));
+      // Prefer Contentful ticket images (often contain "ticket" or "covered" or ctfassets)
+      const scored = imgs
+        .map(img => {
+          const src = img.currentSrc || img.src || "";
+          if (!src || !src.startsWith("http")) return null;
+          if (/logo|icon|favicon|avatar|badge|banner/i.test(src)) return null;
+
+          let score = 0;
+          if (src.includes("images.ctfassets.net")) score += 5;
+          if (/ticket/i.test(src)) score += 4;
+          if (/covered|front|back|instore|instant/i.test(src)) score += 3;
+          if (/\.(webp|png|jpg|jpeg)(\?|$)/i.test(src)) score += 2;
+          const rect = img.getBoundingClientRect();
+          if (rect.width >= 120 && rect.height >= 80) score += 2;
+
+          return { src, score };
+        })
+        .filter(Boolean)
+        .sort((a, b) => b.score - a.score);
+
+      return scored.length > 0 && scored[0].score >= 4 ? scored[0].src : "";
+    });
+
+    return imgUrl;
+  } catch (err) {
+    console.warn(`Could not get ticket image from ${gameUrl}:`, err.message);
+    return "";
+  }
+}
+
 async function run() {
   if (!WEBHOOK_URL || !WEBHOOK_SECRET) {
     throw new Error("Missing APPS_SCRIPT_WEBHOOK_URL or APPS_SCRIPT_WEBHOOK_SECRET");
@@ -45,11 +96,9 @@ async function run() {
 
     fastCashJackpot = await page.evaluate(() => {
       const bodyText = document.body?.innerText || "";
-      // Match "Fast Cash" followed closely by a dollar amount (e.g., $1,234,567 or $450,000)
       const directMatch = bodyText.match(/Fast\s*Cash[\s\S]{0,160}?(\$[\d,]+(?:\.\d{2})?)/i);
       if (directMatch) return directMatch[1];
 
-      // Fallback: check elements containing "Fast Cash" and inspect their parent card
       const candidates = Array.from(document.querySelectorAll("div, section, article, a, span, p, h1, h2, h3, h4"));
       for (const el of candidates) {
         if (/^fast\s*cash$/i.test((el.innerText || "").trim())) {
@@ -67,7 +116,7 @@ async function run() {
     console.warn("Warning: Could not scrape Fast Cash jackpot:", homeErr.message);
   }
 
-  // 2. Scrape Instant Top Prizes table
+  // 2. Scrape Instant Top Prizes table + game detail links
   console.log("Opening Michigan Lottery Prizes Remaining page...");
   await page.goto(TARGET_URL, { waitUntil: "domcontentloaded", timeout: 90000 });
 
@@ -79,21 +128,26 @@ async function run() {
     const rows = Array.from(document.querySelectorAll("table tr"));
 
     for (const row of rows) {
-      const cells = Array.from(row.querySelectorAll("td")).map(c => c.innerText.trim());
+      const cells = Array.from(row.querySelectorAll("td"));
       if (cells.length < 5) continue;
 
-      const gameName = cells[0];
-      const priceText = cells[1];
-      const prizeText = cells[2];
-      const remText = cells[3];
-      const startText = cells[4];
+      const cellTexts = cells.map(c => c.innerText.trim());
+      const gameName = cellTexts[0];
+      const priceText = cellTexts[1];
+      const prizeText = cellTexts[2];
+      const remText = cellTexts[3];
+      const startText = cellTexts[4];
 
       const prizeVal = Number(prizeText.replace(/[^0-9.]/g, ""));
       const remVal = parseInt(remText.replace(/[^0-9]/g, ""), 10);
       const startVal = parseInt(startText.replace(/[^0-9]/g, ""), 10);
-      const priceVal = Number(priceText.replace(/[^0-9.]/g, ""));
+      const priceVal = Number(priceText.replace(/[^0-9]/g, ""));
 
       if (!gameName || !Number.isFinite(prizeVal) || prizeVal <= 0) continue;
+
+      const anchor = cells[0].querySelector("a[href]") || row.querySelector("a[href*='/games/']");
+      const href = anchor ? anchor.getAttribute("href") : "";
+      const gameUrl = href ? new URL(href, window.location.origin).href : "";
 
       const cleanRem = Number.isFinite(remVal) ? remVal : 0;
       const cleanStart = Number.isFinite(startVal) ? startVal : 0;
@@ -104,6 +158,7 @@ async function run() {
         byGame[key] = {
           gameName,
           gameNumber: "",
+          gameUrl,
           price: cleanPrice,
           topPrize: prizeVal,
           topRemaining: cleanRem,
@@ -114,6 +169,9 @@ async function run() {
       } else {
         byGame[key].totalRemaining += cleanRem;
         byGame[key].totalStarting += cleanStart;
+        if (!byGame[key].gameUrl && gameUrl) {
+          byGame[key].gameUrl = gameUrl;
+        }
 
         if (prizeVal > byGame[key].topPrize) {
           byGame[key].topPrize = prizeVal;
@@ -126,9 +184,20 @@ async function run() {
     return byGame;
   });
 
+  // 3. Visit each $1M+ game page to capture its ticket image URL
+  const imageByKey = {};
+  for (const [key, g] of Object.entries(gamesMapObj)) {
+    if ((Number(g.topPrize) || 0) >= 1000000 && g.gameUrl) {
+      console.log(`Fetching ticket image for: ${g.gameName}`);
+      imageByKey[key] = await extractTicketImageUrl(page, g.gameUrl);
+    } else {
+      imageByKey[key] = "";
+    }
+  }
+
   await browser.close();
 
-  const cleanGames = Object.values(gamesMapObj).map(g => ({
+  const cleanGames = Object.entries(gamesMapObj).map(([key, g]) => ({
     gameName: String(g.gameName || "").trim(),
     gameNumber: String(g.gameNumber || "").trim(),
     price: parseMoney(g.price),
@@ -136,7 +205,8 @@ async function run() {
     topRemaining: parseIntClean(g.topRemaining),
     topStart: parseIntClean(g.topStart),
     totalRemaining: parseIntClean(g.totalRemaining),
-    totalStarting: parseIntClean(g.totalStarting)
+    totalStarting: parseIntClean(g.totalStarting),
+    ticketImage: imageByKey[key] || ""
   }));
 
   console.log("Extracted top-prize games:", cleanGames.length);
